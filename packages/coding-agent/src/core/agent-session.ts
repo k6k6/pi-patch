@@ -438,6 +438,7 @@ export class AgentSession {
 
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
+	private _toolExposureOverrides = new WeakMap<ToolDefinition, ToolExposure>();
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
@@ -1687,8 +1688,21 @@ export class AgentSession {
 		return this._getToolExposure(name) !== "direct" && this._toolRegistry.has("tool_search");
 	}
 
+	private deferToolByName(name: string): boolean {
+		const definition = this._toolDefinitions.get(name)?.definition;
+		if (!definition) return false;
+		const exposure = this._toolExposureOverrides.get(definition) ?? definition.exposure ?? "direct";
+		if (exposure === "deferred") return true;
+		if (exposure !== "direct") return false;
+		this._toolExposureOverrides.set(definition, "deferred");
+		const activeTools = this.getActiveToolNames();
+		if (activeTools.includes(name)) this.setActiveToolsByName(activeTools.filter((toolName) => toolName !== name));
+		return true;
+	}
+
 	private _getToolExposure(name: string): ToolExposure {
-		return this._toolDefinitions.get(name)?.definition.exposure ?? "direct";
+		const definition = this._toolDefinitions.get(name)?.definition;
+		return definition ? (this._toolExposureOverrides.get(definition) ?? definition.exposure ?? "direct") : "direct";
 	}
 
 	/**
@@ -3670,6 +3684,7 @@ export class AgentSession {
 				getAllTools: () => this.getAllTools(),
 				getSettings: () => this.settingsManager.getSettings(),
 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
+				deferTool: (name) => this.deferToolByName(name),
 				refreshTools: () => this._refreshToolRegistry(),
 				getCommands,
 				setModel: async (model) => {

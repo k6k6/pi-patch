@@ -193,6 +193,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		getAllTools: notInitialized,
 		getSettings: notInitialized,
 		setActiveTools: notInitialized,
+		deferTool: notInitialized,
 		// registerTool() is valid during extension load; refresh is only needed post-bind.
 		refreshTools: () => {},
 		getCommands: notInitialized,
@@ -477,6 +478,11 @@ function createExtensionAPI(
 		setActiveTools(toolNames: string[]): void {
 			assertActive();
 			runtime.setActiveTools(toolNames);
+		},
+
+		deferTool(name: string): boolean {
+			assertActive();
+			return runtime.deferTool(name);
 		},
 
 		getCommands() {

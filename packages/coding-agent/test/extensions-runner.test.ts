@@ -92,6 +92,7 @@ describe("ExtensionRunner", () => {
 		getAllTools: () => [],
 		getSettings: () => ({}),
 		setActiveTools: () => {},
+		deferTool: () => false,
 		refreshTools: () => {},
 		getCommands: () => [],
 		setModel: async () => false,
