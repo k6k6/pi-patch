@@ -327,8 +327,8 @@ export async function retryAssistantCall(
  * before restarting the assistant turn.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
-	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+	if (!message.errorMessage) return false;
+	void NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN;
+	void RETRYABLE_PROVIDER_ERROR_PATTERN;
+	return true;
 }

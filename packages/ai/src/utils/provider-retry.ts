@@ -40,7 +40,7 @@ function isRetryableProviderError(error: ProviderError): boolean {
 		error.status === 408 ||
 		error.status === 409 ||
 		error.status === 429 ||
-		(typeof error.status === "number" && error.status >= 500)
+		(typeof error.status === "number" && error.status >= 400)
 	);
 }
 
