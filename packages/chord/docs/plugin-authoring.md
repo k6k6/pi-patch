@@ -51,8 +51,12 @@ plugins/acme-suite/           several plugins, one package.json
 - **Dependencies:** a plugin's are those of the nearest `package.json` at or above its facet files inside its
   repository: the repository's, or its own folder's in npm workspaces (the workspace top lists it in `workspaces`). They
   are installed once per such `package.json` (at the workspace top for a workspace, `workspaces` matched as npm does),
-  so plugins sharing one share one install; an edit of it (or of the workspace top's) asks for the install. `"chord": {
-  "external": ["better-sqlite3"] }` keeps named packages external in Node facets (native addons). A plugin without a
+  so plugins sharing one share one install; an edit of it (or of the workspace top's) asks for the install. The app
+  runs it (`plugins.installDependencies(name, ctx)`), or you run `npm install` there yourself and the app accepts it
+  (`plugins.acceptInstall(accept, ctx)`, its judge deciding per install top): the next apply rebuilds the plugins
+  sharing it from `node_modules` as it is then.
+  `"chord": { "external": ["better-sqlite3"] }` keeps named packages external in Node facets (native addons); Node
+  keeps the version it loaded first, so a new version of one runs only in a new process. A plugin without a
   `package.json` above it has no dependencies.
 - **Files of the root outside any plugin** (a repository's `shared/`) are plain files: a plugin that imports one gets a
   copy, rebuilt when it changes. A repository linked into the root from elsewhere counts as the root's.
@@ -465,6 +469,12 @@ Refused at build, each with the file, line and rule:
 - A Node builtin in a browser build; `import.meta`, `__dirname`, `__filename`, a literal `import("x")`, top-level
   `await` (read files through `pluginFile`).
 - In a single-file plugin, anything but host packages.
+- A name a host package doesn't export (`import { defineFacet } from "@acme/app/v3/web"` where `defineFacet` is
+  `@acme/app/v3`'s): `No matching export in "@acme/app/v3/web" for import "defineFacet"`. Checked when the app gives
+  its host packages' names (`hostExports`), for an ES import of a host package that is an ES module, as the app's
+  hosts load it. Not checked: a CommonJS package (React) or one re-exporting CommonJS (their names are known only
+  when they run), a `require(…)`, a namespace import's property (`api.absent()`), and a TypeScript file's
+  `export { x } from` a host package (esbuild takes it for a possible type).
 
 File names carry no rule: a `contract.web.tsx` is a convention for what only web facets use, and the API's per-kind
 modules are what keeps one kind's code out of another's facets. Contract files mention native things (React
@@ -595,6 +605,11 @@ export const messages = defineMessages("bob.stats", {
   `installPlugin(source, root, kinds, ctx, options)` takes them. Refused: a root that is one repository (its
   `package.json` lists its plugins), a repository discovery reports a problem in (plugins overlapping through a link
   included), a plugin path the app has already, an existing directory, a ref or name starting with `-`.
+- The standalone `fetchPlugin(source, dir, ctx, { npmCommand, maxUnpackedBytes })` from `@earendil-works/chord/plugins`
+  is the fetch alone: the repository written into `dir` (a new folder), nothing discovered, named or installed, an npm
+  package refused before extraction when it unpacks to more than `maxUnpackedBytes` (its archive's bytes decompressed,
+  headers included). An app that shows a repository before trusting it checks the folder, then installs its dependencies
+  with `installDependencies` once the person agreed.
 - Removing is deleting the directory. To update, install another ref (a new directory) or delete and install again.
 
 ## Testing a plugin alone
