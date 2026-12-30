@@ -1,0 +1,1810 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -33,9 +33,15 @@
+ - **Three presets**: `opencode`, `balanced`, and `verbose`
+ - **Thinking labels** during streaming and final message rendering, with context sanitization to avoid leaking presentation labels back into future model turns
+ - **Optional native user message box** with markdown-aware rendering and safer ANSI/background handling
+-- **Per-tool ownership toggles** so this extension can coexist with other renderer extensions
++- **Per-tool renderer toggles** so this extension can coexist with other renderer extensions
+ - **Capability-aware settings** that keep MCP and RTK-specific controls aligned with the current environment
+ - **Adapter API for renderer consumers** through the `pi-tool-display/tool-display-api-consumer` subpath export
++
++## Runtime requirement
++
++This version requires a Pi runtime exposing `pi.registerToolRenderer()`. It registers one renderer resolver during extension initialization, without re-registering tools or replacing their executors, schemas, prompts, or shell settings. Older runtimes fail with an explicit error; there is no legacy tool-registration fallback.
++
++The resolver handles built-in displays, configured custom tools, and MCP names even before a server connects. Unknown tools delegate to `next()`. Resolvers run in extension load order, so an earlier extension can still take precedence.
+ 
+ ## Installation
+ 
+@@ -106,6 +112,8 @@
+ 
+ `decorateToolForDisplay(tool, adapter)` applies the runtime decoration immediately when `pi-tool-display` is loaded, or queues the decoration until the API becomes available. Use adapter options such as `kind: "read" | "edit" | "mcp" | "generic"` to select the renderer family; `decorateMcpToolForDisplay(tool)` is the shortcut for MCP-style tools.
+ 
++Explicit consumer adapters retain their path/argument mappings and take precedence over automatic built-in/MCP styling. An enabled `customToolOverrides` entry can still explicitly replace a non-built-in tool's display.
++
+ ## Presets
+ 
+ | Preset | Read Output | Search Output | MCP Output | Bash Output | Preview Lines | Bash Lines |
+@@ -142,7 +150,7 @@
+ | Option | Type | Default | Description |
+ |--------|------|---------|-------------|
+ | `debug` | boolean | `false` | Opt-in file logging for extension diagnostics; missing values are treated as `false` |
+-| `registerToolOverrides` | object | all `true` | Built-in tool ownership flags |
++| `registerToolOverrides` | object | all `true` | Built-in renderer selection flags; do not change execution ownership |
+ | `customToolOverrides` | object | `{}` | Explicit opt-in rendering rules for non-built-in extension tools |
+ | `enableNativeUserMessageBox` | boolean | `true` | Enable bordered user prompt rendering |
+ | `readOutputMode` | string | `"hidden"` | `hidden`, `summary`, or `preview` |
+@@ -160,9 +168,9 @@
+ | `showTruncationHints` | boolean | `false` | Show truncation indicators for compacted output |
+ | `showRtkCompactionHints` | boolean | `false` | Show RTK compaction hints when RTK metadata exists |
+ 
+-### Tool ownership
+-
+-Use `registerToolOverrides` to control which built-in tools this extension owns:
++### Built-in renderer selection
++
++Use `registerToolOverrides` to control which built-in tools this extension renders. The setting name is unchanged; it no longer registers or owns their executors:
+ 
+ ```json
+ {
+@@ -180,11 +188,11 @@
+ 
+ Set any entry to `false` if another extension should handle that tool instead.
+ 
+-> Changes to tool ownership take effect after `/reload`.
++> Selection changes affect newly created tool rows. Run `/reload` to rebuild existing rows. Output-mode settings are read again when a row is rendered.
+ 
+ ### Custom tool overrides
+ 
+-Use `customToolOverrides` when another extension registers a noisy top-level tool and you want `pi-tool-display` to render that tool's call/result output. Custom overrides are explicit opt-in only: unlisted or disabled tools keep their original renderers.
++Use `customToolOverrides` when another extension registers a noisy top-level tool and you want `pi-tool-display` to render that tool's call/result output. Custom overrides are explicit opt-in: ordinary unlisted tools keep their original renderers. Recognized MCP tools use automatic MCP rendering unless an explicit disabled entry opts them out.
+ 
+ ```json
+ {
+@@ -227,7 +235,7 @@
+ - Built-in tool names (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) are ignored here; use `registerToolOverrides` for those.
+ - `generic` call rendering shows the tool name and argument count, then compacts the result according to `outputMode`.
+ - `mcp` call rendering understands MCP proxy-style arguments such as `tool`, `server`, `search`, `describe`, and `connect`.
+-- Changes for already-registered tools take effect after `/reload`; tools registered later can be decorated as they register.
++- Renderer selection happens when each tool row is created, not when a tool registers. Newly registered tools and unregistered historical tool names can both match. Use `/reload` to apply selection changes to existing rows; output modes are read at render time.
+ 
+ ### Example config
+ 
+@@ -287,6 +295,14 @@
+ 
+ When diff input includes Pi anchored read lines such as `12#AB:content`, the renderer treats the anchor as line metadata and displays the `LINE#HASH` label in the gutter while keeping the content aligned for split, unified, and compact diff layouts.
+ 
++Write overwrite diffs use workspace-scoped snapshots captured by a `tool_call` listener, not a replacement `write.execute`. This also works when no pending preview was drawn. Failed calls and calls redirected to a different path by later hooks discard their snapshots. Nested calls do not retain snapshots because they have no independent tool row. Pending snapshots are bounded to 100 entries and cleared on session start, the next agent start, or reload; a displayed row retains its consumed snapshot in renderer state.
++
++Snapshots are local, in-memory observations before execution, not an atomic filesystem history. Concurrent writes to the same file can still invalidate that observation. As before, resumed sessions cannot recover missing previous content and fall back to displaying the supplied write content.
++
++### HTML exports
++
++Pi's current HTML exporter uses its own templates for `bash`, `read`, `write`, `edit`, and `ls`, bypassing custom TUI renderers for those names. Other tools, including MCP and configured custom tools, can use this resolver during export. Terminal styling is therefore not guaranteed to match exported HTML.
++
+ ### Write summaries
+ 
+ When content is available, `write` call summaries include line count and byte size information inline so you can quickly see the size of the pending write before expanding the result.
+@@ -312,17 +328,17 @@
+ 
+ ### Reload safety
+ 
+-`/reload` is fully supported. On reload, the extension cleans up all tool overrides, prototype patches, timers, and event handlers through its built-in disposal registry, then re-registers everything on the next session lifecycle event. No manual cleanup is needed.
+-
+-### Tool ownership conflicts
++`/reload` replaces the extension resolver and cleans up snapshots, adapter decorations, UI patches, and listeners. The new resolver is registered during extension initialization, before session history is rendered. There are no tool-discovery retry timers or `registerTool` interceptors.
++
++### Renderer conflicts
+ 
+ If another extension is already rendering one of the built-in tools:
+ 
+ 1. Set `registerToolOverrides.<tool>` to `false`
+ 2. Run `/reload`
+-3. Use `/tool-display show` to confirm the effective ownership state
+-
+-Built-in tool overrides (including `bash`) are registered with deferred ownership discovery — the extension discovers which tools it owns via `pi.getAllTools()` during `before_agent_start` before overriding, preventing conflicts with other extensions that also register overrides.
++3. Use `/tool-display show` to confirm the effective renderer settings
++
++For built-in names, available `pi.getAllTools()` source metadata is consulted when choosing a renderer. Tools owned by another extension are left alone, preserving their custom parameter/display contract. Metadata is never mutated. Independent renderer extensions compose through `next()` in extension load order.
+ 
+ ### Config not loading
+ 
+@@ -334,7 +350,7 @@
+ 
+ ### MCP or custom tool rendering not appearing
+ 
+-MCP tools are decorated via `pi.registerTool` interception, so they are captured as soon as they register regardless of lifecycle event ordering. If MCP tools still appear unstyled, check that the tool's name or parameter schema matches one of the supported MCP detection heuristics (names containing `mcp`, `server:`, `ctx_`, or parameter schemas with `mcpServer`/`serverUrl`/`server_name`).
++MCP renderers are selected by name when a tool row is created. Names such as `mcp`, `mcp__server__tool`, `ctx_*`, and names containing `:` work without registration. Available tool metadata supplies additional detection by description, source, and parameters. If a name does not match, add it explicitly under `customToolOverrides`. Also check that an earlier resolver is not intercepting the call without invoking `next()`.
+ 
+ For non-MCP extension tools, or MCP-like tools that do not match the heuristics, add the exact tool name under `customToolOverrides` and run `/reload`. Use `kind: "generic"` for ordinary tools and `kind: "mcp"` for MCP proxy-style arguments.
+ 
+@@ -388,6 +404,16 @@
+     └── tool-ui-utils.test.ts        # Utility tests for user message and diff helpers
+ ```
+ 
++## Migration regression tests
++
++The installed npm package may omit the upstream test suite and development dependencies. The focused migration tests can use an existing Pi source checkout without installing packages or invoking provider APIs:
++
++```bash
++node tests/run-workspace-tests.mjs /path/to/pi-mono
++```
++
++This bundles only the plugin/test TypeScript out of `node_modules`, then runs Node's test runner with Pi's source resolver. It exercises renderer selection, live configuration, external ownership, unknown/dynamic MCP tools, adapter consumers, write snapshots, reload cleanup, and real `ToolExecutionComponent` rows.
++
+ ## Development
+ 
+ ```bash
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1,12 +1,5 @@
+-import type {
+-  ExtensionAPI,
+-  ExtensionCommandContext,
+-} from "@earendil-works/pi-coding-agent";
+-import {
+-  loadToolDisplayConfig,
+-  normalizeToolDisplayConfig,
+-  saveToolDisplayConfig,
+-} from "./config-store.js";
++import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
++import { loadToolDisplayConfig, normalizeToolDisplayConfig, saveToolDisplayConfig } from "./config-store.js";
+ import {
+   applyCapabilityConfigGuards,
+   detectToolDisplayCapabilities,
+@@ -16,19 +9,12 @@
+ import { disposeAll, resetDisposed } from "./disposable.js";
+ import { registerThinkingLabeling } from "./thinking-label.js";
+ import registerNativeUserMessageBox from "./user-message-box-native.js";
+-import {
+-  BUILT_IN_TOOL_OVERRIDE_NAMES,
+-  type ToolDisplayConfig,
+-} from "./types.js";
++import { runToolDisplayCommandHandler } from "./config-modal.js";
++import { BUILT_IN_TOOL_OVERRIDE_NAMES, type ToolDisplayConfig } from "./types.js";
+ 
+-function ownershipChanged(
+-  previous: ToolDisplayConfig,
+-  next: ToolDisplayConfig,
+-): boolean {
++function ownershipChanged(previous: ToolDisplayConfig, next: ToolDisplayConfig): boolean {
+   return BUILT_IN_TOOL_OVERRIDE_NAMES.some(
+-    (toolName) =>
+-      previous.registerToolOverrides[toolName] !==
+-      next.registerToolOverrides[toolName],
++    (toolName) => previous.registerToolOverrides[toolName] !== next.registerToolOverrides[toolName],
+   );
+ }
+ 
+@@ -59,13 +45,9 @@
+ 
+   const getConfig = (): ToolDisplayConfig => config;
+   const getCapabilities = (): ToolDisplayCapabilities => capabilities;
+-  const getEffectiveConfig = (): ToolDisplayConfig =>
+-    applyCapabilityConfigGuards(config, capabilities);
++  const getEffectiveConfig = (): ToolDisplayConfig => applyCapabilityConfigGuards(config, capabilities);
+ 
+-  const setConfig = (
+-    next: ToolDisplayConfig,
+-    ctx: ExtensionCommandContext,
+-  ): void => {
++  const setConfig = (next: ToolDisplayConfig, ctx: ExtensionCommandContext): void => {
+     const normalized = normalizeToolDisplayConfig(next);
+     const requiresReload = ownershipChanged(config, normalized);
+     config = normalized;
+@@ -77,7 +59,7 @@
+ 
+     if (requiresReload) {
+       ctx.ui.notify(
+-        "Tool ownership updates apply after /reload.",
++        "Renderer selection updates apply to new tool rows; /reload also updates existing rows.",
+         "warning",
+       );
+     }
+@@ -90,7 +72,6 @@
+   pi.registerCommand("tool-display", {
+     description: "Configure tool output rendering (OpenCode-style)",
+     handler: async (args, ctx) => {
+-      const { runToolDisplayCommandHandler } = await import("./config-modal.js");
+       await runToolDisplayCommandHandler(args, ctx, { getConfig, setConfig, getCapabilities });
+     },
+   });
+diff --git a/src/tool-overrides.ts b/src/tool-overrides.ts
+--- a/src/tool-overrides.ts
++++ b/src/tool-overrides.ts
+@@ -1,5 +1,3 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { join } from "node:path";
+ import type {
+   BashToolDetails,
+   EditToolDetails,
+@@ -8,21 +6,11 @@
+   GrepToolDetails,
+   LsToolDetails,
+   ReadToolDetails,
+-  ToolDefinition,
++  ToolRenderers,
+   ToolRenderResultOptions,
+ } from "@earendil-works/pi-coding-agent";
+-import {
+-  createBashTool,
+-  createEditTool,
+-  createFindTool,
+-  createGrepTool,
+-  createLsTool,
+-  createReadTool,
+-  createWriteTool,
+-  formatSize,
+-} from "@earendil-works/pi-coding-agent";
+-import { Container, Spacer, Text } from "@earendil-works/pi-tui";
+-import { resolvePiAgentDir } from "./agent-dir.js";
++import { formatSize } from "@earendil-works/pi-coding-agent";
++import { Container, Spacer, Text, type Component } from "@earendil-works/pi-tui";
+ import { renderBashCall } from "./bash-display.js";
+ import { logToolDisplayDebug } from "./debug-logger.js";
+ import { registerCleanup } from "./disposable.js";
+@@ -45,16 +33,12 @@
+   type PendingDiffPreviewData,
+ } from "./pending-diff-preview.js";
+ import {
+-  buildPromptSnippetFromDescription,
+-  extractPromptMetadata,
+   getTextField,
+   isMcpToolCandidate,
+-  MCP_PROXY_PROMPT_GUIDELINES,
+-  MCP_PROXY_PROMPT_SNIPPET,
+   toRecord,
+ } from "./tool-metadata.js";
+ import { BUILT_IN_TOOL_OVERRIDE_NAMES } from "./types.js";
+-import { toCustomToolOverrideKind, toCustomToolOutputMode, normalizeCustomToolOverrideEntry } from "./config-store.js";
++import { normalizeCustomToolOverrideEntry } from "./config-store.js";
+ import type {
+   BuiltInToolOverrideName,
+   CustomToolOverrideConfig,
+@@ -65,16 +49,6 @@
+   getWriteContentSizeBytes,
+   shouldRenderWriteCallSummary,
+ } from "./write-display-utils.js";
+-
+-interface BuiltInTools {
+-  read: ReturnType<typeof createReadTool>;
+-  grep: ReturnType<typeof createGrepTool>;
+-  find: ReturnType<typeof createFindTool>;
+-  ls: ReturnType<typeof createLsTool>;
+-  bash: ReturnType<typeof createBashTool>;
+-  edit: ReturnType<typeof createEditTool>;
+-  write: ReturnType<typeof createWriteTool>;
+-}
+ 
+ type ConfigGetter = () => ToolDisplayConfig;
+ 
+@@ -118,6 +92,7 @@
+ }
+ 
+ export interface WriteExecutionMeta {
++  path?: string;
+   previousContent?: string;
+   fileExistedBeforeWrite: boolean;
+ }
+@@ -127,17 +102,6 @@
+   data?: PendingDiffPreviewData;
+ }
+ 
+-interface PiSettingsShellConfig {
+-  shellPath?: unknown;
+-  shellCommandPrefix?: unknown;
+-}
+-
+-interface BashToolOverrideOptions {
+-  shellPath?: string;
+-  commandPrefix?: string;
+-}
+-
+-const builtInToolCache = new Map<string, BuiltInTools>();
+ const RTK_COMPACTION_LABEL = "compacted by RTK";
+ export const WRITE_EXECUTION_META_LIMIT = 100;
+ const WRITE_EXECUTION_META_STATE_KEY = "__piToolDisplayWriteExecutionMeta";
+@@ -146,17 +110,10 @@
+ 
+ const TOOL_DISPLAY_API_KEY = Symbol.for("pi-tool-display.api.v1");
+ const TOOL_DISPLAY_PENDING_DECORATIONS_KEY = Symbol.for("pi-tool-display.pendingDecorations.v1");
+-const TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY = Symbol.for("pi-tool-display.registerToolInterceptor.v1");
+ const TOOL_DISPLAY_DECORATED_PROPERTIES = [
+   "renderCall",
+   "renderResult",
+   "renderShell",
+-  "label",
+-  "description",
+-  "promptSnippet",
+-  "promptGuidelines",
+-  "parameters",
+-  "prepareArguments",
+ ] as const;
+ 
+ type ToolDisplayKind = "read" | "edit" | "mcp" | "generic";
+@@ -193,19 +150,10 @@
+   [TOOL_DISPLAY_PENDING_DECORATIONS_KEY]?: PendingToolDisplayDecoration[];
+ };
+ 
+-type PiWithRegisterToolInterception = ExtensionAPI & {
+-  [TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY]?: {
+-    original: ExtensionAPI["registerTool"];
+-    wrapped: ExtensionAPI["registerTool"];
+-  };
+-};
+-
+ const decoratedToolDescriptors = new WeakMap<RuntimeToolDefinition, ToolPropertyDescriptorSnapshot>();
+ const decoratedTools = new Set<RuntimeToolDefinition>();
+-
+-function registerRuntimeTool(pi: ExtensionAPI, tool: RuntimeToolDefinition): void {
+-  pi.registerTool(tool as unknown as ToolDefinition);
+-}
++// Explicit consumer adapters take precedence over automatic name-based styling.
++const adapterRenderers = new WeakSet<object>();
+ 
+ function captureToolPropertyDescriptors(
+   tool: RuntimeToolDefinition,
+@@ -246,125 +194,6 @@
+   decoratedTools.clear();
+ }
+ 
+-
+-function getToolPrepareArguments(tool: unknown): unknown {
+-  const prepareArguments = toRecord(tool).prepareArguments;
+-  return typeof prepareArguments === "function" ? prepareArguments : undefined;
+-}
+-
+-function cloneToolParameters(parameters: unknown, seen = new WeakMap<object, unknown>()): unknown {
+-  if (parameters === null || typeof parameters !== "object") {
+-    return parameters;
+-  }
+-
+-  if (seen.has(parameters)) {
+-    return seen.get(parameters);
+-  }
+-
+-  const clone: object = Array.isArray(parameters)
+-    ? []
+-    : Object.create(Object.getPrototypeOf(parameters) as object | null) as object;
+-  seen.set(parameters, clone);
+-
+-  for (const key of Reflect.ownKeys(parameters)) {
+-    const descriptor = Object.getOwnPropertyDescriptor(parameters, key);
+-    if (!descriptor) {
+-      continue;
+-    }
+-
+-    if ("value" in descriptor) {
+-      descriptor.value = cloneToolParameters(descriptor.value as unknown, seen);
+-    }
+-
+-    Object.defineProperty(clone, key, descriptor);
+-  }
+-
+-  return clone;
+-}
+-
+-function clearBuiltInToolCache(): void {
+-  builtInToolCache.clear();
+-}
+-
+-function getStringSetting(value: unknown): string | undefined {
+-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+-}
+-
+-function loadBashToolOverrideOptions(): BashToolOverrideOptions {
+-  const settingsPath = join(resolvePiAgentDir(), "settings.json");
+-  if (!existsSync(settingsPath)) {
+-    return {};
+-  }
+-
+-  try {
+-    const rawSettings = JSON.parse(readFileSync(settingsPath, "utf-8")) as PiSettingsShellConfig;
+-    return {
+-      shellPath: getStringSetting(rawSettings.shellPath),
+-      commandPrefix: getStringSetting(rawSettings.shellCommandPrefix),
+-    };
+-  } catch (error) {
+-    logToolDisplayDebug("Failed to read Pi settings for bash tool overrides.", error);
+-    return {};
+-  }
+-}
+-
+-function getBuiltInTools(cwd: string): BuiltInTools {
+-  let tools = builtInToolCache.get(cwd);
+-  if (!tools) {
+-    tools = createLazyBuiltInTools(cwd);
+-    builtInToolCache.set(cwd, tools);
+-  }
+-  return tools;
+-}
+-
+-function createLazyBuiltInTools(cwd: string): BuiltInTools {
+-  const cache = new Map<string, unknown>();
+-  const get = <K extends keyof BuiltInTools>(name: K, factory: () => BuiltInTools[K]): BuiltInTools[K] => {
+-    if (!cache.has(name)) {
+-      cache.set(name, factory());
+-    }
+-    return cache.get(name) as BuiltInTools[K];
+-  };
+-  return {
+-    get read() { return get("read", () => createReadTool(cwd)); },
+-    get grep() { return get("grep", () => createGrepTool(cwd)); },
+-    get find() { return get("find", () => createFindTool(cwd)); },
+-    get ls() { return get("ls", () => createLsTool(cwd)); },
+-    get bash() { return get("bash", () => createBashTool(cwd, loadBashToolOverrideOptions())); },
+-    get edit() { return get("edit", () => createEditTool(cwd)); },
+-    get write() { return get("write", () => createWriteTool(cwd)); },
+-  } as BuiltInTools;
+-}
+-
+-function createLazyToolRecord<T>(
+-  bootstrapTools: BuiltInTools,
+-  factory: (tool: BuiltInTools[keyof BuiltInTools]) => T,
+-): Record<keyof BuiltInTools, T> {
+-  const cache = new Map<string, unknown>();
+-  const get = (name: keyof BuiltInTools): T => {
+-    if (!cache.has(name)) {
+-      cache.set(name, factory(bootstrapTools[name]));
+-    }
+-    return cache.get(name) as T;
+-  };
+-  return {
+-    get read() { return get("read"); },
+-    get grep() { return get("grep"); },
+-    get find() { return get("find"); },
+-    get ls() { return get("ls"); },
+-    get bash() { return get("bash"); },
+-    get edit() { return get("edit"); },
+-    get write() { return get("write"); },
+-  } as Record<keyof BuiltInTools, T>;
+-}
+-
+-function createLazyPromptMetadata(bootstrapTools: BuiltInTools): Record<keyof BuiltInTools, ReturnType<typeof extractPromptMetadata>> {
+-  return createLazyToolRecord(bootstrapTools, extractPromptMetadata);
+-}
+-
+-function createLazyClonedParameters(bootstrapTools: BuiltInTools): Record<keyof BuiltInTools, unknown> {
+-  return createLazyToolRecord(bootstrapTools, (tool) => cloneToolParameters(tool.parameters));
+-}
+ 
+ function captureExistingWriteContent(
+   cwd: string,
+@@ -1235,7 +1064,7 @@
+   return renderMcpPreview(mcpCtx);
+ }
+ 
+-function isBuiltInToolName(toolName: string): boolean {
++function isBuiltInToolName(toolName: string): toolName is BuiltInToolOverrideName {
+   return (BUILT_IN_TOOL_OVERRIDE_NAMES as readonly string[]).includes(toolName);
+ }
+ 
+@@ -1419,7 +1248,7 @@
+   context: ToolRenderContextLike | undefined,
+   adapter: ToolDisplayAdapter = {},
+   getConfig: ConfigGetter,
+- ): unknown {
++ ): Component {
+   const lineCount = adapter.getEditLineCount?.(context?.args) ?? getEditLineCount(context?.args);
+   const { fallbackText, earlyResult } = handleEditOrWriteResult(result, options, context, theme, lineCount, "editing", "Edit failed.");
+   if (earlyResult) {
+@@ -1542,6 +1371,11 @@
+         decorated.renderShell = "default";
+       }
+ 
++      for (const renderer of [decorated.renderCall, decorated.renderResult]) {
++        if (typeof renderer === "function") {
++          adapterRenderers.add(renderer);
++        }
++      }
+       return decorated as T;
+     },
+     registerAdapter(adapter: ToolDisplayAdapter): string {
+@@ -1576,27 +1410,26 @@
+   }
+ }
+ 
+-export function registerToolDisplayOverrides(
+-  pi: ExtensionAPI,
+-  getConfig: ConfigGetter,
+-): void {
+-  clearBuiltInToolCache();
++/** Register presentation only; the original tool definitions and executors remain untouched. */
++export function registerToolDisplayOverrides(pi: ExtensionAPI, getConfig: ConfigGetter): void {
++  if (typeof pi.registerToolRenderer !== "function") {
++    throw new Error("pi-tool-display requires a Pi runtime with registerToolRenderer().");
++  }
++
+   const toolDisplayApi = installToolDisplayApi(getConfig);
++  const writeExecutionMetaByToolCallId = new Map<string, WriteExecutionMeta>();
+   registerCleanup(() => {
++    clearWriteExecutionMeta(writeExecutionMetaByToolCallId);
++    // Only tools explicitly queued by adapter consumers are mutated, never getAllTools() metadata.
+     restoreToolPropertyDescriptors(decoratedToolDescriptors, decoratedTools);
+     const globalWithApi = globalThis as GlobalWithToolDisplayApi;
+     if (globalWithApi[TOOL_DISPLAY_API_KEY] === toolDisplayApi) {
+       delete globalWithApi[TOOL_DISPLAY_API_KEY];
+     }
+   });
+-  const bootstrapTools = getBuiltInTools(process.cwd());
+-  const builtInPromptMetadata = createLazyPromptMetadata(bootstrapTools);
+-  const clonedParameters = createLazyClonedParameters(bootstrapTools);
+-  const writeExecutionMetaByToolCallId = new Map<string, WriteExecutionMeta>();
+-  const registeredBuiltInToolOverrides = new Set<BuiltInToolOverrideName>();
+ 
+   const isExternallyOwnedBuiltInTool = (toolName: BuiltInToolOverrideName): boolean => {
+-    const allTools = tryGetAllTools(pi, "Built-in tool override ownership discovery unavailable during extension load; registering renderer for pre-bind history rendering.");
++    const allTools = tryGetAllTools(pi, "Tool source metadata unavailable while resolving display renderers.");
+     if (!allTools) {
+       return false;
+     }
+@@ -1616,39 +1449,6 @@
+     return false;
+   };
+ 
+-  const registerIfOwned = (
+-    toolName: BuiltInToolOverrideName,
+-    register: () => void,
+-  ): void => {
+-    if (
+-      registeredBuiltInToolOverrides.has(toolName) ||
+-      !getConfig().registerToolOverrides[toolName] ||
+-      isExternallyOwnedBuiltInTool(toolName)
+-    ) {
+-      return;
+-    }
+-
+-    register();
+-    registeredBuiltInToolOverrides.add(toolName);
+-  };
+-
+-  function createBuiltinToolBase(toolName: keyof BuiltInTools) {
+-    return {
+-      description: bootstrapTools[toolName].description,
+-      ...builtInPromptMetadata[toolName],
+-      parameters: clonedParameters[toolName],
+-      prepareArguments: getToolPrepareArguments(bootstrapTools[toolName]),
+-      async execute(toolCallId: string, params: Record<string, unknown>, signal: unknown, onUpdate: unknown, ctx: { cwd: string }) {
+-        return getBuiltInTools(ctx.cwd)[toolName].execute(
+-          toolCallId,
+-          params as never,
+-          signal as never,
+-          onUpdate as never,
+-        );
+-      },
+-    };
+-  }
+-
+   const renderSearchToolResult = (
+     result: ToolRenderInput,
+     options: ToolRenderResultOptions,
+@@ -1664,458 +1464,295 @@
+     return { scope: getSearchScope(args), limitSuffix: args.limit !== undefined ? ` (limit ${args.limit})` : "" };
+   };
+ 
+-  registerIfOwned("read", () => {
+-    registerRuntimeTool(pi, {
+-      name: "read",
+-      label: "read",
+-      ...createBuiltinToolBase("read"),
++  const builtInRenderers: Record<BuiltInToolOverrideName, ToolRenderers> = {
++    read: {
++      renderShell: "default",
+       renderCall(args, theme) {
+         return renderReadDisplayCall(args, theme);
+       },
+       renderResult(result, options, theme) {
+         return renderReadDisplayResult(result, options, getConfig(), theme);
+       },
+-    });
+-  });
+-
+-  registerIfOwned("grep", () => {
+-    registerRuntimeTool(pi, {
+-      name: "grep",
+-    label: "grep",
+-    ...createBuiltinToolBase("grep"),
+-    renderCall(args, theme) {
+-      const scope = getSearchScope(args);
+-      const globSuffix = args.glob ? ` (${args.glob})` : "";
+-      const limitSuffix =
+-        args.limit !== undefined ? ` limit ${args.limit}` : "";
+-      return formatSearchCallLine("grep", `/${args.pattern}/`, ` in ${scope}${globSuffix}${limitSuffix}`, theme);
+     },
+-    renderResult(result, options, theme) {
+-      return renderSearchToolResult(result, options, theme, "match", "matches");
++    grep: {
++      renderShell: "default",
++      renderCall(rawArgs, theme) {
++        const args = toRecord(rawArgs);
++        const scope = getSearchScope(args);
++        const globSuffix = args.glob ? ` (${args.glob})` : "";
++        const limitSuffix = args.limit !== undefined ? ` limit ${args.limit}` : "";
++        return formatSearchCallLine("grep", `/${args.pattern}/`, ` in ${scope}${globSuffix}${limitSuffix}`, theme);
++      },
++      renderResult(result, options, theme) {
++        return renderSearchToolResult(result, options, theme, "match", "matches");
++      },
+     },
+-    });
+-  });
+-
+-  registerIfOwned("find", () => {
+-    registerRuntimeTool(pi, {
+-      name: "find",
+-    label: "find",
+-    ...createBuiltinToolBase("find"),
+-    renderCall(args, theme) {
+-      const { scope, limitSuffix } = buildSearchCallSuffix(args);
+-      return formatSearchCallLine("find", args.pattern as string, ` in ${scope}${limitSuffix}`, theme);
++    find: {
++      renderShell: "default",
++      renderCall(args, theme) {
++        const { scope, limitSuffix } = buildSearchCallSuffix(toRecord(args));
++        return formatSearchCallLine(
++          "find",
++          getTextField(args, "pattern") ?? "...",
++          ` in ${scope}${limitSuffix}`,
++          theme,
++        );
++      },
++      renderResult(result, options, theme) {
++        return renderSearchToolResult(result, options, theme, "result");
++      },
+     },
+-    renderResult(result, options, theme) {
+-      return renderSearchToolResult(result, options, theme, "result");
++    ls: {
++      renderShell: "default",
++      renderCall(args, theme) {
++        const { scope, limitSuffix } = buildSearchCallSuffix(toRecord(args));
++        return formatSearchCallLine("ls", scope, limitSuffix, theme);
++      },
++      renderResult(result, options, theme) {
++        return renderSearchToolResult(result, options, theme, "entry", "entries");
++      },
+     },
+-    });
+-  });
+-
+-  registerIfOwned("ls", () => {
+-    registerRuntimeTool(pi, {
+-      name: "ls",
+-    label: "ls",
+-    ...createBuiltinToolBase("ls"),
+-    renderCall(args, theme) {
+-      const { scope, limitSuffix } = buildSearchCallSuffix(args);
+-      return formatSearchCallLine("ls", scope, limitSuffix, theme);
++    edit: {
++      renderShell: "default",
++      renderCall(args, theme, context) {
++        return renderEditDisplayCall(args, theme, context, {}, getConfig);
++      },
++      renderResult(result, options, theme, context) {
++        return renderEditDisplayResult(result as never, options, theme, context, {}, getConfig);
++      },
+     },
+-    renderResult(result, options, theme) {
+-      return renderSearchToolResult(result, options, theme, "entry", "entries");
++    write: {
++      renderShell: "default",
++      renderCall(args, theme, context) {
++        const content = getToolContentArg(args);
++        const lineCount = countWriteContentLines(content);
++        const sizeBytes = getWriteContentSizeBytes(content);
++        const path = shortenPath(getToolPathArg(args));
++        const suffix = shouldRenderWriteCallSummary({
++          hasContent: content !== undefined,
++          hasDetailedResultHeader: false,
++        })
++          ? formatWriteCallSuffix(lineCount, sizeBytes, theme)
++          : "";
++        const summaryText = `${theme.fg("toolTitle", theme.bold("write"))} ${theme.fg("accent", path || "...")}${suffix}`;
++        if (!context.argsComplete || !context.isPartial) {
++          return textResult(summaryText);
++        }
++
++        const previewKey = JSON.stringify({ path: getToolPathArg(args) ?? null, content: content ?? null });
++        const previewData = resolvePendingDiffPreview(context, WRITE_PENDING_PREVIEW_STATE_KEY, previewKey, () =>
++          buildPendingWritePreviewData(args, context.cwd),
++        );
++        return buildPendingDiffCallComponent(summaryText, previewData, context, getConfig(), theme);
++      },
++      renderResult(result, options, theme, context) {
++        const content = getToolContentArg(context?.args);
++        const lineCount = countWriteContentLines(content);
++        const { fallbackText, earlyResult } = handleEditOrWriteResult(
++          result,
++          options,
++          context,
++          theme,
++          lineCount,
++          "writing",
++          "Write failed.",
++        );
++        if (earlyResult) {
++          return earlyResult;
++        }
++
++        const config = getConfig();
++        const executionMeta = getWriteExecutionMeta(context, writeExecutionMetaByToolCallId);
++        return renderWriteDiffResult(
++          content,
++          {
++            expanded: options.expanded,
++            filePath: getToolPathArg(context?.args),
++            previousContent: executionMeta?.previousContent,
++            fileExistedBeforeWrite: executionMeta?.fileExistedBeforeWrite ?? false,
++          },
++          config,
++          theme,
++          fallbackText,
++        );
++      },
+     },
+-    });
+-  });
+-
+-  registerIfOwned("edit", () => {
+-    registerRuntimeTool(pi, {
+-      name: "edit",
+-    label: "edit",
+-    description: bootstrapTools.edit.description,
+-    ...builtInPromptMetadata.edit,
+-    parameters: clonedParameters.edit,
+-    renderShell: "default",
+-    prepareArguments: getToolPrepareArguments(bootstrapTools.edit),
+-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+-      return getBuiltInTools(ctx.cwd).edit.execute(
+-        toolCallId,
+-        params as never,
+-        signal,
+-        onUpdate as never,
+-      );
+-    },
+-    renderCall(args, theme, context) {
+-      return renderEditDisplayCall(args, theme, context, {}, getConfig);
+-    },
+-    renderResult(result, options, theme, context) {
+-      return renderEditDisplayResult(result as never, options, theme, context, {}, getConfig);
+-    },
+-    });
+-  });
+-
+-  registerIfOwned("write", () => {
+-    registerRuntimeTool(pi, {
+-      name: "write",
+-    label: "write",
+-    description: bootstrapTools.write.description,
+-    ...builtInPromptMetadata.write,
+-    parameters: clonedParameters.write,
+-    prepareArguments: getToolPrepareArguments(bootstrapTools.write),
+-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+-      const previous = captureExistingWriteContent(ctx.cwd, params.path);
+-      recordWriteExecutionMeta(writeExecutionMetaByToolCallId, toolCallId, {
+-        fileExistedBeforeWrite: previous.existed,
+-        previousContent: previous.content,
+-      });
+-
+-      return getBuiltInTools(ctx.cwd).write.execute(
+-        toolCallId,
+-        params as never,
+-        signal,
+-        onUpdate as never,
+-      );
+-    },
+-    renderCall(args, theme, context) {
+-      const content = getToolContentArg(args);
+-      const lineCount = countWriteContentLines(content);
+-      const sizeBytes = getWriteContentSizeBytes(content);
+-      const path = shortenPath(getToolPathArg(args));
+-      const suffix = shouldRenderWriteCallSummary({
+-        hasContent: content !== undefined,
+-        hasDetailedResultHeader: false,
+-      })
+-        ? formatWriteCallSuffix(lineCount, sizeBytes, theme)
+-        : "";
+-      const summaryText = `${theme.fg("toolTitle", theme.bold("write"))} ${theme.fg("accent", path || "...")}${suffix}`;
+-      if (!context.argsComplete || !context.isPartial) {
+-        return textResult(summaryText);
+-      }
+-
+-      const previewKey = JSON.stringify({ path: getToolPathArg(args) ?? null, content: content ?? null });
+-      const previewData = resolvePendingDiffPreview(
+-        context,
+-        WRITE_PENDING_PREVIEW_STATE_KEY,
+-        previewKey,
+-        () => buildPendingWritePreviewData(args, context.cwd),
+-      );
+-      return buildPendingDiffCallComponent(summaryText, previewData, context, getConfig(), theme);
+-    },
+-    renderResult(result, options, theme, context) {
+-      const content = getToolContentArg(context?.args);
+-      const lineCount = countWriteContentLines(content);
+-      const { fallbackText, earlyResult } = handleEditOrWriteResult(result, options, context, theme, lineCount, "writing", "Write failed.");
+-      if (earlyResult) {
+-        return earlyResult;
+-      }
+-
+-      const config = getConfig();
+-      const executionMeta = getWriteExecutionMeta(
+-        context,
+-        writeExecutionMetaByToolCallId,
+-      );
+-      return renderWriteDiffResult(
+-        content,
+-        {
+-          expanded: options.expanded,
+-          filePath: getToolPathArg(context?.args),
+-          previousContent: executionMeta?.previousContent,
+-          fileExistedBeforeWrite: executionMeta?.fileExistedBeforeWrite ?? false,
+-        },
+-        config,
+-        theme,
+-        fallbackText,
+-      );
+-    },
+-    });
+-  });
+-
+-  registerIfOwned("bash", () => {
+-    registerRuntimeTool(pi, {
+-      name: "bash",
+-    label: "bash",
+-    ...createBuiltinToolBase("bash"),
+-    renderCall(args, theme, context) {
+-      return renderBashCall(args, theme, context as never);
+-    },
+-    renderResult(result, options, theme, context) {
+-      const config = getConfig();
+-      const details = result.details as BashToolDetails | undefined;
+-      const rawOutput = extractTextOutput(result);
+-
+-      if (options.isPartial) {
+-        return renderBashLivePreview(rawOutput, options, config, theme, details);
+-      }
+-
+-      if (isToolError(result, context)) {
+-        return renderBashErrorResult(rawOutput, options, config, theme, details);
+-      }
+-
+-      const lines = prepareOutputLines(rawOutput, options);
+-
+-      if (lines.length === 0) {
+-        let text = formatBashNoOutputLine(getStringField(context?.args, "command"), theme);
++    bash: {
++      renderShell: "default",
++      renderCall(args, theme, context) {
++        return renderBashCall(args, theme, context as never);
++      },
++      renderResult(result, options, theme, context) {
++        const config = getConfig();
++        const details = result.details as BashToolDetails | undefined;
++        const rawOutput = extractTextOutput(result);
++
++        if (options.isPartial) {
++          return renderBashLivePreview(rawOutput, options, config, theme, details);
++        }
++
++        if (isToolError(result, context)) {
++          return renderBashErrorResult(rawOutput, options, config, theme, details);
++        }
++
++        const lines = prepareOutputLines(rawOutput, options);
++
++        if (lines.length === 0) {
++          let text = formatBashNoOutputLine(getStringField(context?.args, "command"), theme);
++          if (config.showTruncationHints) {
++            text += formatBashTruncationHints(details, theme);
++          }
++          return textResult(text);
++        }
++
++        if (config.bashOutputMode === "summary") {
++          if (options.expanded) {
++            const maxLines = getExpandedPreviewLineLimit(lines, config);
++            return renderBashPreviewWithHints(lines, maxLines, config, theme, options, details);
++          }
++
++          let summary = formatBashSummary(lines, details, theme, config.showTruncationHints);
++          summary += formatExpandHint(theme);
++          if (config.showTruncationHints) {
++            summary += formatBashTruncationHints(details, theme);
++          }
++          return textResult(summary);
++        }
++
++        if (config.bashOutputMode === "preview") {
++          const maxLines = options.expanded ? getExpandedPreviewLineLimit(lines, config) : config.previewLines;
++          return renderBashPreviewWithHints(lines, maxLines, config, theme, options, details);
++        }
++
++        if (!options.expanded && config.bashCollapsedLines === 0) {
++          let hidden = theme.fg("muted", "↳ output hidden");
++          if (config.showTruncationHints) {
++            hidden += formatBashTruncationHints(details, theme);
++          }
++          return textResult(hidden);
++        }
++
++        const maxLines = options.expanded ? lines.length : config.bashCollapsedLines;
++        let text = buildPreviewText(lines, maxLines, theme, options.expanded);
+         if (config.showTruncationHints) {
+           text += formatBashTruncationHints(details, theme);
+         }
+         return textResult(text);
++      },
++    },
++  };
++
++  pi.registerToolRenderer((toolName, next) => {
++    const base = next();
++    const config = getConfig();
++    if (!config.enabled) {
++      return base;
++    }
++
++    const hasAdapter = [base?.renderCall, base?.renderResult].some(
++      (renderer) => typeof renderer === "function" && adapterRenderers.has(renderer),
++    );
++    if (isBuiltInToolName(toolName)) {
++      if (hasAdapter || !config.registerToolOverrides[toolName] || isExternallyOwnedBuiltInTool(toolName)) {
++        return base;
+       }
+-
+-      if (config.bashOutputMode === "summary") {
+-        if (options.expanded) {
+-          const maxLines = getExpandedPreviewLineLimit(lines, config);
+-          return renderBashPreviewWithHints(lines, maxLines, config, theme, options, details);
+-        }
+-
+-        let summary = formatBashSummary(
+-          lines,
+-          details,
+-          theme,
+-          config.showTruncationHints,
+-        );
+-        summary += formatExpandHint(theme);
+-        if (config.showTruncationHints) {
+-          summary += formatBashTruncationHints(details, theme);
+-        }
+-        return textResult(summary);
++      return { ...base, ...builtInRenderers[toolName] };
++    }
++
++    const override = getRuntimeCustomToolOverride(toolName, config);
++    if (override) {
++      if (!override.enabled) {
++        return base;
+       }
+-
+-      if (config.bashOutputMode === "preview") {
+-        const maxLines = options.expanded
+-          ? getExpandedPreviewLineLimit(lines, config)
+-          : config.previewLines;
+-        return renderBashPreviewWithHints(lines, maxLines, config, theme, options, details);
+-      }
+-
+-      if (!options.expanded && config.bashCollapsedLines === 0) {
+-        let hidden = theme.fg("muted", "↳ output hidden");
+-        if (config.showTruncationHints) {
+-          hidden += formatBashTruncationHints(details, theme);
+-        }
+-        return textResult(hidden);
+-      }
+-
+-      const maxLines = options.expanded
+-        ? lines.length
+-        : config.bashCollapsedLines;
+-      let text = buildPreviewText(lines, maxLines, theme, options.expanded);
+-      if (config.showTruncationHints) {
+-        text += formatBashTruncationHints(details, theme);
+-      }
+-      return textResult(text);
+-    },
+-    });
+-  });
+-
+-  const wrappedCustomToolNames = new Set<string>();
+-  registerCleanup(() => wrappedCustomToolNames.clear());
+-
+-  const getCustomOverrideForCandidate = (candidate: unknown): {
+-    toolName: string;
+-    override: CustomToolOverrideConfig;
+-  } | undefined => {
+-    const toolName = getTextField(candidate, "name");
+-    if (!toolName) {
+-      return undefined;
+-    }
+-
+-    const override = getRuntimeCustomToolOverride(toolName, getConfig());
+-    if (!override?.enabled) {
+-      return undefined;
+-    }
+-
+-    return { toolName, override };
+-  };
+-
+-  const decorateCustomToolOverrideCandidate = (candidate: unknown): boolean => {
+-    const customOverride = getCustomOverrideForCandidate(candidate);
+-    if (!customOverride || wrappedCustomToolNames.has(customOverride.toolName)) {
+-      return customOverride !== undefined;
+-    }
+-
+-    const { toolName, override } = customOverride;
+-    const runtimeTool = candidate as RuntimeToolDefinition;
+-    applyToolDisplayDecorationInPlace(
+-      runtimeTool,
+-      toolDisplayApi,
+-      {
+-        kind: override.kind,
+-        overrideExistingRenderers: true,
++      return {
++        ...base,
+         renderCall(args, theme) {
+-          if (override.kind === "mcp") {
+-            return formatMcpCallLine("mcp", "MCP Proxy", toRecord(args), theme);
+-          }
+-          return formatGenericToolCallLine(toolName, args, theme);
++          const current = getRuntimeCustomToolOverride(toolName, getConfig()) ?? override;
++          return current.kind === "mcp"
++            ? formatMcpCallLine("mcp", "MCP Proxy", toRecord(args), theme)
++            : formatGenericToolCallLine(toolName, args, theme);
+         },
+         renderResult(result, options, theme) {
+-          return renderCustomToolResult(
+-            result as ToolRenderInput,
+-            options,
+-            getConfig(),
+-            override.outputMode,
+-            theme,
+-          );
++          const current = getRuntimeCustomToolOverride(toolName, getConfig()) ?? override;
++          return renderCustomToolResult(result, options, getConfig(), current.outputMode, theme);
+         },
++      };
++    }
++
++    if (hasAdapter) {
++      return base;
++    }
++
++    // Names also work before tools have registered (for example, while resuming MCP history).
++    const candidate = isMcpToolCandidate({ name: toolName })
++      ? { name: toolName }
++      : tryGetAllTools(pi, "Tool metadata unavailable while resolving MCP display.")?.find(
++          (tool) => getTextField(tool, "name") === toolName,
++        );
++    if (!isMcpToolCandidate(candidate)) {
++      return base;
++    }
++
++    const toolLabel = getTextField(candidate, "label") ?? (toolName === "mcp" ? "MCP Proxy" : `MCP ${toolName}`);
++    return {
++      ...base,
++      renderCall(args, theme) {
++        return formatMcpCallLine(toolName, toolLabel, toRecord(args), theme);
+       },
+-    );
+-
+-    wrappedCustomToolNames.add(toolName);
+-    return true;
+-  };
+-
+-  const wrappedMcpToolNames = new Set<string>();
+-  registerCleanup(() => wrappedMcpToolNames.clear());
+-
+-  const decorateMcpToolCandidate = (candidate: unknown): void => {
+-    if (getCustomOverrideForCandidate(candidate)) {
+-      return;
+-    }
+-
+-    if (!isMcpToolCandidate(candidate)) {
+-      return;
+-    }
+-
+-    const toolName = getTextField(candidate, "name");
+-    if (!toolName || wrappedMcpToolNames.has(toolName)) {
+-      return;
+-    }
+-
+-    const toolRecord = toRecord(candidate);
+-    const prepareArgumentsDelegate =
+-      typeof toolRecord.prepareArguments === "function"
+-        ? (toolRecord.prepareArguments as (args: unknown) => unknown)
+-        : undefined;
+-    const toolLabel =
+-      getTextField(candidate, "label") ||
+-      (toolName === "mcp" ? "MCP Proxy" : `MCP ${toolName}`);
+-    const toolDescription =
+-      getTextField(candidate, "description") || "MCP tool";
+-    const parameters = toRecord(toolRecord.parameters);
+-
+-    const promptMetadata =
+-      toolName === "mcp"
+-        ? {
+-            promptSnippet: MCP_PROXY_PROMPT_SNIPPET,
+-            promptGuidelines: [...MCP_PROXY_PROMPT_GUIDELINES],
+-          }
+-        : {
+-            promptSnippet: buildPromptSnippetFromDescription(
+-              toolDescription,
+-              `Call MCP tool '${toolName}'.`,
+-            ),
+-          };
+-
+-    const runtimeTool = candidate as RuntimeToolDefinition;
+-    applyToolDisplayDecorationInPlace(
+-      runtimeTool,
+-      toolDisplayApi,
+-      {
+-        kind: "mcp",
+-        overrideExistingRenderers: true,
+-        renderCall(args, theme) {
+-          return formatMcpCallLine(toolName, toolLabel, toRecord(args), theme);
+-        },
+-        renderResult(result, options, theme) {
+-          return renderMcpResult(
+-            result as ToolRenderInput,
+-            options,
+-            getConfig(),
+-            theme,
+-          );
+-        },
++      renderResult(result, options, theme) {
++        return renderMcpResult(result, options, getConfig(), theme);
+       },
+-    );
+-    Object.assign(runtimeTool, {
+-      label: toolLabel,
+-      description: toolDescription,
+-      ...promptMetadata,
+-      parameters,
+-      prepareArguments: prepareArgumentsDelegate,
+-    });
+-
+-    wrappedMcpToolNames.add(toolName);
+-  };
+-
+-  const installMcpRegistrationInterceptor = (): void => {
+-    const piWithInterception = pi as PiWithRegisterToolInterception;
+-    const existingInterception = piWithInterception[TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY];
+-    if (existingInterception && pi.registerTool === existingInterception.wrapped) {
+-      pi.registerTool = existingInterception.original;
+-      delete piWithInterception[TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY];
+-    }
+-
+-    const originalRegisterTool = pi.registerTool;
+-    const wrappedRegisterTool = function registerToolWithMcpDecoration(
+-      this: ExtensionAPI,
+-      tool: ToolDefinition,
+-    ): void {
+-      originalRegisterTool.call(this, tool);
+-      try {
+-        if (!decorateCustomToolOverrideCandidate(tool)) {
+-          decorateMcpToolCandidate(tool);
+-        }
+-      } catch (error) {
+-        logToolDisplayDebug("Tool display registration decoration failed.", error);
++    };
++  });
++
++  // Capture old content independently of rendering: fast calls may never show a pending preview.
++  // This observes the local workspace only; it does not replace write or change its arguments/result.
++  registerCleanup(
++    pi.on("tool_call", (event, ctx) => {
++      const config = getConfig();
++      if (
++        event.toolName !== "write" ||
++        event.parentToolCallId ||
++        !config.enabled ||
++        !config.registerToolOverrides.write ||
++        isExternallyOwnedBuiltInTool("write")
++      ) {
++        return;
+       }
+-    } as ExtensionAPI["registerTool"];
+-
+-    pi.registerTool = wrappedRegisterTool;
+-    piWithInterception[TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY] = {
+-      original: originalRegisterTool,
+-      wrapped: wrappedRegisterTool,
+-    };
+-
+-    registerCleanup(() => {
+-      if (pi.registerTool === wrappedRegisterTool) {
+-        pi.registerTool = originalRegisterTool;
++      const path = getToolPathArg(event.input);
++      if (!path) {
++        return;
+       }
+-      const currentInterception = piWithInterception[TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY];
+-      if (currentInterception?.wrapped === wrappedRegisterTool) {
+-        delete piWithInterception[TOOL_DISPLAY_REGISTER_TOOL_INTERCEPTOR_KEY];
++      const previous = captureExistingWriteContent(ctx.cwd, path);
++      recordWriteExecutionMeta(writeExecutionMetaByToolCallId, event.toolCallId, {
++        path,
++        fileExistedBeforeWrite: previous.existed,
++        previousContent: previous.content,
++      });
++    }),
++  );
++
++  registerCleanup(
++    pi.on("tool_result", (event) => {
++      if (event.toolName !== "write") {
++        return;
+       }
+-    });
+-  };
+-
+-  installMcpRegistrationInterceptor();
+-
+-  const registerMcpToolOverrides = (): void => {
+-    const allTools = tryGetAllTools(pi, "MCP tool override discovery failed.");
+-    if (!allTools) {
+-      return;
+-    }
+-
+-    for (const candidate of allTools) {
+-      if (!decorateCustomToolOverrideCandidate(candidate)) {
+-        decorateMcpToolCandidate(candidate);
++      const snapshot = writeExecutionMetaByToolCallId.get(event.toolCallId);
++      // A later tool_call handler may redirect the write. Never diff against a different file.
++      if (event.isError || (snapshot && snapshot.path !== getToolPathArg(event.input))) {
++        writeExecutionMetaByToolCallId.delete(event.toolCallId);
+       }
+-    }
+-  };
+-
+-  const mcpDiscoveryRetryTimers = new Set<ReturnType<typeof setTimeout> & { unref?: () => void }>();
+-  registerCleanup(() => {
+-    for (const timer of mcpDiscoveryRetryTimers) {
+-      clearTimeout(timer);
+-    }
+-    mcpDiscoveryRetryTimers.clear();
+-  });
+-
+-  const scheduleMcpToolOverrideDiscovery = (): void => {
+-    for (const delayMs of [25, 75, 150, 300]) {
+-      const timer = setTimeout(() => {
+-        mcpDiscoveryRetryTimers.delete(timer);
+-        registerMcpToolOverrides();
+-      }, delayMs) as ReturnType<typeof setTimeout> & { unref?: () => void };
+-      mcpDiscoveryRetryTimers.add(timer);
+-      timer.unref?.();
+-    }
+-  };
+-
+-  pi.on("session_start", async () => {
+-    clearWriteExecutionMeta(writeExecutionMetaByToolCallId);
+-    registerMcpToolOverrides();
+-    scheduleMcpToolOverrideDiscovery();
+-  });
+-  pi.on("before_agent_start", async () => {
+-    clearWriteExecutionMeta(writeExecutionMetaByToolCallId);
+-    registerMcpToolOverrides();
+-    scheduleMcpToolOverrideDiscovery();
+-  });
+-}
++    }),
++  );
++
++  registerCleanup(
++    pi.on("session_start", () => {
++      clearWriteExecutionMeta(writeExecutionMetaByToolCallId);
++    }),
++  );
++  registerCleanup(
++    pi.on("before_agent_start", () => {
++      clearWriteExecutionMeta(writeExecutionMetaByToolCallId);
++    }),
++  );
++}
+diff --git a/tests/tool-renderers.test.ts b/tests/tool-renderers.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/tool-renderers.test.ts
+@@ -0,0 +1,456 @@
++import assert from "node:assert/strict";
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, test } from "node:test";
++import {
++  initTheme,
++  ToolExecutionComponent,
++  type ExtensionAPI,
++  type ExtensionContext,
++  type Theme,
++  type ToolRendererResolver,
++  type ToolRenderers,
++} from "@earendil-works/pi-coding-agent";
++import { Text, type Component, type TUI } from "@earendil-works/pi-tui";
++import { decorateToolForDisplay, getToolDisplayApi } from "../tool-display-api-consumer.js";
++import { disposeAll, resetDisposed } from "../src/disposable.js";
++import {
++  clearWriteExecutionMeta,
++  getWriteExecutionMeta,
++  recordWriteExecutionMeta,
++  registerToolDisplayOverrides,
++  WRITE_EXECUTION_META_LIMIT,
++  type ToolDisplayApi,
++  type WriteExecutionMeta,
++} from "../src/tool-overrides.js";
++import { DEFAULT_TOOL_DISPLAY_CONFIG, type ToolDisplayConfig } from "../src/types.js";
++
++const theme = {
++  fg: (_color: string, text: string) => text,
++  bg: (_color: string, text: string) => text,
++  bold: (text: string) => text,
++  getBgAnsi: () => "",
++} as unknown as Theme;
++const plain = (component: Component): string =>
++  component
++    .render(100)
++    .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd())
++    .join("\n")
++    .trim();
++const directories: string[] = [];
++
++beforeEach(() => {
++  resetDisposed();
++  initTheme("dark");
++});
++afterEach(() => {
++  disposeAll();
++  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
++});
++
++function workspace(): string {
++  const directory = mkdtempSync(join(tmpdir(), "pi-tool-renderers-"));
++  directories.push(directory);
++  return directory;
++}
++
++type TestRenderContext = Omit<Parameters<NonNullable<ToolRenderers["renderCall"]>>[2], "args" | "state"> & {
++  args: Record<string, unknown>;
++  state: Record<string, unknown>;
++};
++
++function context(args: Record<string, unknown> = {}, cwd = process.cwd(), toolCallId = "call-1"): TestRenderContext {
++  return {
++    args,
++    cwd,
++    toolCallId,
++    state: {},
++    invalidate() {},
++    lastComponent: undefined,
++    argsComplete: true,
++    executionStarted: true,
++    isPartial: false,
++    isError: false,
++    expanded: false,
++    showImages: false,
++  };
++}
++
++type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
++function harness() {
++  let config: ToolDisplayConfig = structuredClone(DEFAULT_TOOL_DISPLAY_CONFIG);
++  let tools: Array<{ name: string; description?: string; sourceInfo?: { source: string }; parameters?: object }> = [];
++  let metadataAvailable = true;
++  const resolvers: ToolRendererResolver[] = [];
++  const handlers = new Map<string, Set<Handler>>();
++  const registerTool = () => assert.fail("A renderer extension must not register or replace an executor");
++  const pi = {
++    registerTool,
++    registerToolRenderer: (resolver: ToolRendererResolver) => resolvers.push(resolver),
++    getAllTools: () => {
++      if (!metadataAvailable) throw new Error("runtime not bound yet");
++      return tools;
++    },
++    on: (event: string, handler: Handler) => {
++      const group = handlers.get(event) ?? new Set<Handler>();
++      group.add(handler);
++      handlers.set(event, group);
++      return () => group.delete(handler);
++    },
++  } as unknown as ExtensionAPI;
++  registerToolDisplayOverrides(pi, () => config);
++  assert.equal(pi.registerTool, registerTool);
++  assert.equal(resolvers.length, 1);
++  return {
++    pi,
++    handlers,
++    resolve: (name: string, base?: ToolRenderers) => resolvers[0](name, () => base),
++    configure: (patch: Partial<ToolDisplayConfig>) => {
++      config = { ...config, ...patch };
++    },
++    setTools: (value: typeof tools) => {
++      tools = value;
++    },
++    setMetadataAvailable: (value: boolean) => {
++      metadataAvailable = value;
++    },
++    emit: async (event: string, payload: Record<string, unknown>, cwd = process.cwd()) => {
++      for (const handler of handlers.get(event) ?? []) {
++        const result = await handler({ type: event, ...payload }, { cwd } as ExtensionContext);
++        assert.equal(result, undefined, "Display hooks must not change execution results or arguments");
++      }
++    },
++  };
++}
++
++function resultText(
++  renderers: ToolRenderers | undefined,
++  text: string,
++  ctx = context(),
++  details: unknown = undefined,
++): string {
++  assert.ok(renderers?.renderResult);
++  return plain(
++    renderers.renderResult(
++      { content: [{ type: "text", text }], details },
++      { expanded: ctx.expanded, isPartial: ctx.isPartial },
++      theme,
++      ctx,
++    ),
++  );
++}
++
++function callText(renderers: ToolRenderers | undefined, ctx = context()): string {
++  assert.ok(renderers?.renderCall);
++  return plain(renderers.renderCall(ctx.args, theme, ctx));
++}
++
++test("registers one resolver, no executors or polling lifecycle handlers", () => {
++  const h = harness();
++  assert.deepEqual([...h.handlers.keys()], ["tool_call", "tool_result", "session_start", "before_agent_start"]);
++  for (const name of ["read", "grep", "find", "ls", "bash", "edit", "write"]) {
++    const resolved = h.resolve(name);
++    assert.equal(resolved?.renderShell, "default");
++    assert.equal(typeof resolved?.renderCall, "function");
++    assert.equal(typeof resolved?.renderResult, "function");
++    assert.equal("execute" in (resolved ?? {}), false);
++    assert.equal("parameters" in (resolved ?? {}), false);
++  }
++});
++
++test("passes unknown and disabled tools through without dropping downstream renderers", () => {
++  const h = harness();
++  const base: ToolRenderers = { renderShell: "self", renderCall: () => new Text("original") };
++  assert.equal(h.resolve("unknown", base), base);
++  assert.equal(h.resolve("unknown"), undefined);
++  h.configure({ registerToolOverrides: { ...DEFAULT_TOOL_DISPLAY_CONFIG.registerToolOverrides, read: false } });
++  assert.equal(h.resolve("read", base), base);
++  h.configure({ enabled: false });
++  assert.equal(h.resolve("bash", base), base);
++});
++
++test("preserves external builtin ownership and does not mutate metadata or definitions", () => {
++  const h = harness();
++  const metadata = Object.freeze({ name: "read", sourceInfo: Object.freeze({ source: "extension" }) });
++  h.setTools([metadata]);
++  const base = Object.freeze({ renderShell: "self" as const, renderCall: () => new Text("external") });
++  assert.equal(h.resolve("read", base), base);
++  assert.deepEqual(Object.keys(metadata), ["name", "sourceInfo"]);
++});
++
++test("forces the old default edit shell while preserving the base object", () => {
++  const h = harness();
++  const base = Object.freeze({ renderShell: "self" as const, renderCall: () => new Text("base") });
++  assert.equal(h.resolve("edit", base)?.renderShell, "default");
++  assert.equal(base.renderShell, "self");
++});
++
++test("read and search modes still render hidden, summary, expanded and partial output", () => {
++  const h = harness();
++  const read = h.resolve("read");
++  assert.equal(resultText(read, "alpha\nbeta"), "");
++  h.configure({ readOutputMode: "summary", searchOutputMode: "count" });
++  assert.match(resultText(read, "alpha\nbeta"), /loaded 2 lines/);
++  assert.match(resultText(h.resolve("grep"), "alpha\nbeta"), /2 matches returned/);
++  const ctx = context({ path: "sample.txt", offset: 3, limit: 2 });
++  assert.match(callText(read, ctx), /sample.txt:3-4/);
++  ctx.expanded = true;
++  assert.match(resultText(read, "alpha\nbeta", ctx), /alpha\nbeta/);
++  ctx.isPartial = true;
++  assert.match(resultText(read, "", ctx), /reading/);
++});
++
++test("bash preserves live output, summary and context-based errors", () => {
++  const h = harness();
++  h.configure({ bashOutputMode: "summary" });
++  const bash = h.resolve("bash");
++  assert.match(resultText(bash, "one\ntwo"), /2 lines returned/);
++  const ctx = context({ command: "echo hi" });
++  ctx.isPartial = true;
++  assert.match(resultText(bash, "streaming", ctx), /streaming/);
++  ctx.isPartial = false;
++  ctx.isError = true;
++  assert.match(resultText(bash, "permission denied", ctx), /command failed/);
++});
++
++test("renders unknown MCP history even before metadata is bound", () => {
++  const h = harness();
++  h.setMetadataAvailable(false);
++  h.configure({ mcpOutputMode: "summary" });
++  const renderers = h.resolve("mcp__docs__search");
++  assert.match(callText(renderers, context({ query: "pi" })), /MCP mcp__docs__search/);
++  assert.match(resultText(renderers, "one\ntwo"), /2 lines returned/);
++  assert.equal(h.resolve("non_mcp_tool"), undefined);
++});
++
++test("detects newly registered MCP tools through metadata without writing to it", () => {
++  const h = harness();
++  assert.equal(h.resolve("remote_query"), undefined);
++  const metadata = Object.freeze({ name: "remote_query", description: "Search an MCP endpoint" });
++  h.setTools([metadata]);
++  assert.match(callText(h.resolve("remote_query")), /MCP remote_query/);
++  assert.deepEqual(Object.keys(metadata), ["name", "description"]);
++});
++
++test("explicit codemode overrides beat existing renderers and read current settings", () => {
++  const h = harness();
++  const base = Object.freeze({ renderShell: "self" as const, renderResult: () => new Text("original") });
++  h.configure({ customToolOverrides: { codemode: { enabled: true, kind: "generic", outputMode: "summary" } } });
++  const renderers = h.resolve("codemode", base);
++  assert.equal(renderers?.renderShell, "self");
++  assert.match(callText(renderers, context({ code: "return 1" })), /codemode \(1 arg\)/);
++  assert.match(resultText(renderers, "one\ntwo"), /2 lines returned/);
++  h.configure({ customToolOverrides: { codemode: { enabled: true, kind: "generic", outputMode: "hidden" } } });
++  assert.equal(resultText(renderers, "one\ntwo"), "");
++  assert.equal(plain(base.renderResult()), "original");
++});
++
++test("disabled custom MCP overrides opt out of automatic MCP rendering", () => {
++  const h = harness();
++  const base = { renderCall: () => new Text("original") };
++  h.configure({ customToolOverrides: { mcp: { enabled: false, kind: "mcp", outputMode: "hidden" } } });
++  assert.equal(h.resolve("mcp", base), base);
++});
++
++test("MCP-style custom gateways retain call target formatting", () => {
++  const h = harness();
++  h.configure({ customToolOverrides: { gateway: { enabled: true, kind: "mcp", outputMode: "preview" } } });
++  assert.match(callText(h.resolve("gateway"), context({ tool: "search", server: "docs" })), /call docs:search/);
++});
++
++test("captures write snapshots without renderCall or overriding write execution", async () => {
++  const h = harness();
++  const cwd = workspace();
++  const args = { path: "file.txt", content: "new content\n" };
++  writeFileSync(join(cwd, args.path), "old content\n");
++  await h.emit("tool_call", { toolName: "write", toolCallId: "write-1", input: args }, cwd);
++  assert.equal(readFileSync(join(cwd, args.path), "utf8"), "old content\n");
++  writeFileSync(join(cwd, args.path), args.content);
++  await h.emit("tool_result", { toolName: "write", toolCallId: "write-1", input: args, isError: false }, cwd);
++  const ctx = context(args, cwd, "write-1");
++  ctx.expanded = true;
++  const renderers = h.resolve("write");
++  const output = resultText(renderers, "done", ctx);
++  assert.match(output, /old content/);
++  assert.match(output, /new content/);
++  await h.emit("before_agent_start", {}, cwd);
++  assert.equal(resultText(renderers, "done", ctx), output, "Per-row state survives the next turn");
++});
++
++test("write create and pending previews still work", async () => {
++  const h = harness();
++  const cwd = workspace();
++  const args = { path: "new.txt", content: "new text\n" };
++  const ctx = context(args, cwd);
++  ctx.isPartial = true;
++  const write = h.resolve("write");
++  assert.match(callText(write, ctx), /pending create/);
++  await h.emit("tool_call", { toolName: "write", toolCallId: ctx.toolCallId, input: args }, cwd);
++  ctx.isPartial = false;
++  assert.match(resultText(write, "done", ctx), /new text/);
++});
++
++test("edit pending preview and result diff keep the original renderers", () => {
++  const h = harness();
++  const cwd = workspace();
++  writeFileSync(join(cwd, "edit.txt"), "before\n");
++  const ctx = context({ path: "edit.txt", oldText: "before", newText: "after" }, cwd);
++  ctx.isPartial = true;
++  const edit = h.resolve("edit");
++  assert.match(callText(edit, ctx), /pending edit/);
++  ctx.isPartial = false;
++  assert.match(resultText(edit, "done", ctx, { diff: "-1|before\n+1|after", firstChangedLine: 1 }), /before/);
++});
++
++for (const cleanup of ["tool_result_error", "redirect", "session_start", "before_agent_start"] as const) {
++  test(`write snapshots are discarded on ${cleanup}`, async () => {
++    const h = harness();
++    const cwd = workspace();
++    const args = { path: "a.txt", content: "new\n" };
++    writeFileSync(join(cwd, args.path), "obsolete snapshot\n");
++    await h.emit("tool_call", { toolName: "write", toolCallId: "old", input: args }, cwd);
++    if (cleanup === "tool_result_error" || cleanup === "redirect") {
++      await h.emit(
++        "tool_result",
++        {
++          toolName: "write",
++          toolCallId: "old",
++          isError: cleanup === "tool_result_error",
++          input: cleanup === "redirect" ? { ...args, path: "b.txt" } : args,
++        },
++        cwd,
++      );
++    } else {
++      await h.emit(cleanup, {}, cwd);
++    }
++    const output = resultText(h.resolve("write"), "done", context(args, cwd, "old"));
++    assert.doesNotMatch(output, /obsolete snapshot/);
++  });
++}
++
++test("nested write calls do not retain unrendered snapshots", async () => {
++  const h = harness();
++  const cwd = workspace();
++  const args = { path: "file.txt", content: "new" };
++  writeFileSync(join(cwd, args.path), "nested snapshot");
++  await h.emit("tool_call", { toolName: "write", toolCallId: "outer/1", parentToolCallId: "outer", input: args }, cwd);
++  assert.doesNotMatch(resultText(h.resolve("write"), "done", context(args, cwd, "outer/1")), /nested snapshot/);
++});
++
++test("snapshot retention remains bounded and moves consumed entries into row state", () => {
++  const snapshots = new Map<string, WriteExecutionMeta>();
++  for (let index = 0; index <= WRITE_EXECUTION_META_LIMIT; index++) {
++    recordWriteExecutionMeta(snapshots, String(index), {
++      previousContent: String(index),
++      fileExistedBeforeWrite: true,
++    });
++  }
++  assert.equal(snapshots.size, WRITE_EXECUTION_META_LIMIT);
++  assert.equal(snapshots.has("0"), false);
++  const ctx = context({}, process.cwd(), "1");
++  assert.equal(getWriteExecutionMeta(ctx, snapshots)?.previousContent, "1");
++  assert.equal(snapshots.has("1"), false);
++  clearWriteExecutionMeta(snapshots);
++  assert.equal(getWriteExecutionMeta(ctx, snapshots)?.previousContent, "1");
++});
++
++test("adapter consumers preserve path mapping, registration and existing-renderer precedence", () => {
++  harness();
++  const api = getToolDisplayApi() as ToolDisplayApi;
++  const tool = { name: "fetch_file", execute: async () => "unchanged", parameters: { value: 1 } };
++  const id = api.registerAdapter({ toolName: tool.name, kind: "read", pathFields: ["filename"] });
++  const decorated = api.decorateTool(tool) as typeof tool & ToolRenderers;
++  assert.equal(decorated.execute, tool.execute);
++  assert.equal(decorated.parameters, tool.parameters);
++  assert.match(callText(decorated, context({ filename: "mapped.txt" })), /mapped.txt/);
++  assert.equal(api.unregisterAdapter(id), true);
++  const base = { ...tool, renderCall: () => new Text("keep") };
++  assert.equal(api.decorateTool(base, { kind: "read" }).renderCall, base.renderCall);
++  assert.notEqual(
++    api.decorateTool(base, { kind: "read", overrideExistingRenderers: true }).renderCall,
++    base.renderCall,
++  );
++});
++
++test("explicit adapter mappings survive automatic MCP and builtin detection", () => {
++  const h = harness();
++  const api = getToolDisplayApi() as ToolDisplayApi;
++  for (const name of ["read", "mcp__files__read"]) {
++    const decorated = api.decorateTool({ name }, { kind: "read", pathFields: ["filename"] }) as ToolRenderers;
++    h.setMetadataAvailable(false);
++    assert.equal(h.resolve(name, decorated), decorated);
++    assert.match(callText(h.resolve(name, decorated), context({ filename: "adapter-path.txt" })), /adapter-path.txt/);
++  }
++  const decorated = api.decorateTool({ name: "mcp__files__read" }, { kind: "read" }) as ToolRenderers;
++  h.configure({ customToolOverrides: { mcp__files__read: { enabled: true, kind: "generic", outputMode: "summary" } } });
++  assert.match(callText(h.resolve("mcp__files__read", decorated)), /mcp__files__read/);
++});
++
++test("queued consumer decorations drain and restore on reload", () => {
++  assert.equal(getToolDisplayApi(), undefined);
++  const tool = { name: "external_read" };
++  assert.equal(decorateToolForDisplay(tool, { kind: "read" }), tool);
++  const h = harness();
++  assert.match(callText(tool as ToolRenderers, context({ path: "queued.txt" })), /queued.txt/);
++  disposeAll();
++  assert.deepEqual(tool, { name: "external_read" });
++  assert.equal(getToolDisplayApi(), undefined);
++  assert.equal(
++    [...h.handlers.values()].every((group) => group.size === 0),
++    true,
++  );
++  resetDisposed();
++  harness();
++  assert.ok(getToolDisplayApi());
++});
++
++test("real TUI rows retain folding and use updated display settings", () => {
++  const h = harness();
++  h.configure({ customToolOverrides: { codemode: { enabled: true, kind: "generic", outputMode: "summary" } } });
++  const tui = { requestRender() {} } as unknown as TUI;
++  const row = new ToolExecutionComponent(
++    "codemode",
++    "row-1",
++    { code: "return 1" },
++    {},
++    h.resolve("codemode"),
++    tui,
++    process.cwd(),
++  );
++  row.setArgsComplete();
++  row.markExecutionStarted();
++  row.updateResult({ content: [{ type: "text", text: "line one\nline two" }], isError: false });
++  assert.match(plain(row), /2 lines returned/);
++  assert.doesNotMatch(plain(row), /line one/);
++  row.setExpanded(true);
++  assert.match(plain(row), /line one/);
++  h.configure({ customToolOverrides: { codemode: { enabled: true, kind: "generic", outputMode: "hidden" } } });
++  row.invalidate();
++  assert.doesNotMatch(plain(row), /line one/);
++});
++
++test("real TUI write rows share snapshots between result and expansion", async () => {
++  const h = harness();
++  const cwd = workspace();
++  const args = { path: "file.txt", content: "after\n" };
++  writeFileSync(join(cwd, args.path), "before\n");
++  const tui = { requestRender() {} } as unknown as TUI;
++  const row = new ToolExecutionComponent("write", "row-write", args, {}, h.resolve("write"), tui, cwd);
++  row.setArgsComplete();
++  await h.emit("tool_call", { toolName: "write", toolCallId: "row-write", input: args }, cwd);
++  writeFileSync(join(cwd, args.path), args.content);
++  row.updateResult({ content: [{ type: "text", text: "done" }], isError: false });
++  await h.emit("before_agent_start", {}, cwd);
++  row.setExpanded(true);
++  assert.match(plain(row), /before/);
++  assert.match(plain(row), /after/);
++});
++
++test("rejects runtimes without registerToolRenderer instead of silently replacing tools", () => {
++  assert.throws(
++    () => registerToolDisplayOverrides({} as ExtensionAPI, () => DEFAULT_TOOL_DISPLAY_CONFIG),
++    /requires.*registerToolRenderer/,
++  );
++  assert.equal(getToolDisplayApi(), undefined);
++});
+diff --git a/tests/run-workspace-tests.mjs b/tests/run-workspace-tests.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/run-workspace-tests.mjs
+@@ -0,0 +1,38 @@
++// Run the installed package's focused tests against a Pi source checkout, without installing dependencies.
++import { spawnSync } from "node:child_process";
++import { mkdtempSync, rmSync } from "node:fs";
++import { createRequire } from "node:module";
++import { tmpdir } from "node:os";
++import { join, resolve } from "node:path";
++import { fileURLToPath, pathToFileURL } from "node:url";
++
++if (!process.argv[2]) {
++  console.error("Usage: node tests/run-workspace-tests.mjs /path/to/pi-mono");
++  process.exit(1);
++}
++const workspace = resolve(process.argv[2]);
++const require = createRequire(join(workspace, "package.json"));
++const { build } = require("esbuild");
++const directory = mkdtempSync(join(tmpdir(), "pi-tool-display-tests-"));
++try {
++  const outfile = join(directory, "tool-renderers.test.mjs");
++  // Bundle our TS out of node_modules, where Node deliberately disables native type stripping.
++  await build({
++    entryPoints: [fileURLToPath(new URL("./tool-renderers.test.ts", import.meta.url))],
++    outfile,
++    bundle: true,
++    format: "esm",
++    platform: "node",
++    packages: "external",
++    sourcemap: "inline",
++  });
++  const resolver = pathToFileURL(join(workspace, "packages/coding-agent/src/experimental/source-resolver.ts"));
++  const result = spawnSync(process.execPath, ["--import", resolver.href, "--test", outfile], {
++    stdio: "inherit",
++    env: { ...process.env, PI_OFFLINE: "1" },
++  });
++  if (result.error) throw result.error;
++  process.exitCode = result.status ?? 1;
++} finally {
++  rmSync(directory, { recursive: true, force: true });
++}

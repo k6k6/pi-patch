@@ -1,0 +1,8 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": {
+		"incremental": true,
+		"tsBuildInfoFile": "../node_modules/.cache/check/personal.tsbuildinfo"
+	},
+	"include": ["./**/*.ts", "../packages/coding-agent/src/utils/highlight-js.d.ts"]
+}
